@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.xiaoai.metalfx.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "AccessorFrontendGpuDevice",
+    "AccessorFrontendGpuSurface",
+    "AccessorVulkanCommandEncoder",
+    "AccessorVulkanGpuSurface",
+    "MixinDebugScreenEntryList",
+    "MixinGameRenderer",
+    "MixinMinecraft",
+    "MixinVulkanBackend",
+    "MixinVulkanGpuSurface"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

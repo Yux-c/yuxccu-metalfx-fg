@@ -1,0 +1,198 @@
+#version 450
+
+// 小爱 MetalFX 2x 帧生成（v0.3.0）：融合世界颜色捕获 + 全场景深度合并与相机/角色运动矢量计算着色器
+// 输入：RenderPearl 原版深度、可选 Voxy 远景深度与主世界颜色（均底向上存储）
+// 输出：Metal 顶向下坐标系 Reverse-Z 深度（r32f）、像素位移运动矢量（rg16f）及可选融合捕获世界颜色（rgba8）
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uVanillaDepth;
+layout(set = 0, binding = 1) uniform sampler2D uVoxyDepth;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D uOutDepth;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D uOutMotion;
+
+layout(set = 0, binding = 4, std140) uniform MotionUniform {
+    mat4 currInvViewProj;    // 偏移   0：当前帧原版 inv(Proj * View)，裁剪空间 -> 相机相对世界空间
+    mat4 prevViewProj;       // 偏移  64：上一帧原版 (Proj * View)，上一帧相机相对世界空间 -> 上一帧裁剪空间
+    mat4 currViewProj;       // 偏移 128：当前帧原版 (Proj * View)，可选，用于 Voxy 深度平滑衔接
+    mat4 vxCurrInvViewProj;  // 偏移 192：当前帧 Voxy inv(vxProj * vxView)
+    mat4 vxPrevViewProj;     // 偏移 256：上一帧 Voxy (vxProj * vxView)
+    vec4 camDeltaAndNear;    // 偏移 320：xyz = currCamPos - prevCamPos，w = nearPlane
+    vec4 playerDeltaAndFar;  // 偏移 336：xyz = currPlayerPos - prevPlayerPos，w = farPlane
+    vec4 playerAabbMin;      // 偏移 352：xyz = 第三人称玩家相机相对 AABB 下界，w = handDepthThreshold（Standard-Z）
+    vec4 playerAabbMax;      // 偏移 368：xyz = 第三人称玩家相机相对 AABB 上界，w = hasCurrViewProj（>0.5 有效）
+    uvec4 flagsAndSize;      // 偏移 384：x = outW，y = outH，z = 标志位掩码，w = 保留
+} ubo;
+
+layout(set = 0, binding = 5) uniform sampler2D uMainColor;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D uOutWorldColor;
+
+const uint FLAG_VANILLA_DEPTH_REVERSED = 1u;
+const uint FLAG_HAS_VOXY               = 2u;
+const uint FLAG_HAS_PLAYER_AABB        = 4u;
+const uint FLAG_IS_FIRST_PERSON        = 8u;
+const uint FLAG_VANILLA_CLIP_OPENGL    = 16u;
+const uint FLAG_VOXY_CLIP_OPENGL       = 32u;
+const uint FLAG_WRITE_WORLD_COLOR      = 64u;
+const uint FLAG_GATHER_VANILLA_DEPTH   = 128u;
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy;
+    uvec2 outSize = ubo.flagsAndSize.xy;
+    if (px.x >= outSize.x || px.y >= outSize.y) {
+        return;
+    }
+
+    uint flags = ubo.flagsAndSize.z;
+    bool vanillaDepthReversed = (flags & FLAG_VANILLA_DEPTH_REVERSED) != 0u;
+    bool hasVoxy              = (flags & FLAG_HAS_VOXY) != 0u;
+    bool hasPlayerAabb        = (flags & FLAG_HAS_PLAYER_AABB) != 0u;
+    bool isFirstPerson        = (flags & FLAG_IS_FIRST_PERSON) != 0u;
+    bool vanillaClipOpenGL    = (flags & FLAG_VANILLA_CLIP_OPENGL) != 0u;
+    bool voxyClipOpenGL       = (flags & FLAG_VOXY_CLIP_OPENGL) != 0u;
+
+    vec2 fOutSize = vec2(outSize);
+    vec2 currPx = vec2(px) + vec2(0.5);
+    // Metal 纹理坐标：左上角为 (0, 0)，右下角为 (1, 1)
+    vec2 uvMetal = currPx / fOutSize;
+    // RenderPearl 与 Voxy 纹理按 OpenGL 习惯底向上存储，采样时翻转 V 轴
+    vec2 uvSample = vec2(uvMetal.x, 1.0 - uvMetal.y);
+
+    // 融合路径：当深度输入与插值输出尺寸一致时，同 Pass 一次性完成世界颜色 Y 翻转双线性捕获，省去独立 Blit Pass
+    if ((flags & FLAG_WRITE_WORLD_COLOR) != 0u) {
+        imageStore(uOutWorldColor, ivec2(px), texture(uMainColor, uvSample));
+    }
+
+    // 屏幕 NDC XY：左 -1 右 +1，下 -1 上 +1（与 RenderPearl 正视口 + OpenGL 投影矩阵严格一致）
+    vec2 ndcXY = vec2(uvMetal.x * 2.0 - 1.0, 1.0 - uvMetal.y * 2.0);
+
+    // 深度降采样时对 2x2 邻域执行 textureGather 取最近表面深度（Reverse-Z 取 max、Standard-Z 取 min），抑制树叶细缝在前景与天空间闪烁
+    float rawVanillaZ;
+    if ((flags & FLAG_GATHER_VANILLA_DEPTH) != 0u) {
+        vec4 zg = textureGather(uVanillaDepth, uvSample, 0);
+        rawVanillaZ = vanillaDepthReversed
+                ? max(max(zg.x, zg.y), max(zg.z, zg.w))
+                : min(min(zg.x, zg.y), min(zg.z, zg.w));
+    } else {
+        rawVanillaZ = texture(uVanillaDepth, uvSample).r;
+    }
+    bool isVanillaSky = vanillaDepthReversed ? (rawVanillaZ <= 1e-6) : (rawVanillaZ >= 1.0 - 1e-6);
+    float vanillaStdZ = vanillaDepthReversed ? (1.0 - rawVanillaZ) : rawVanillaZ;
+    float vanillaRevZ = vanillaDepthReversed ? rawVanillaZ : (1.0 - rawVanillaZ);
+
+    float outRevZ = 0.0;
+    vec2 motion = vec2(0.0);
+    bool handled = false;
+
+    if (!isVanillaSky) {
+        // 情形 1：第一人称手持物品/手臂固定贴近相机，强制零运动以消除前景拖影与扭曲
+        float handThresh = ubo.playerAabbMin.w;
+        if (isFirstPerson && handThresh > 0.0 && vanillaStdZ < handThresh) {
+            outRevZ = clamp(vanillaRevZ, 1e-6, 1.0);
+            motion = vec2(0.0);
+            handled = true;
+        } else {
+            // 情形 2：原版近景地形/实体/水体，反投影到当前相机相对世界坐标并重投影至上一帧
+            float clipZ = vanillaClipOpenGL ? (rawVanillaZ * 2.0 - 1.0) : rawVanillaZ;
+            vec4 currWorldH = ubo.currInvViewProj * vec4(ndcXY, clipZ, 1.0);
+            if (abs(currWorldH.w) > 1e-6) {
+                vec3 worldPos = currWorldH.xyz / currWorldH.w;
+                vec3 prevWorldPos = worldPos + ubo.camDeltaAndNear.xyz;
+                // 第三人称模式下，处于本地玩家（含 YSM 角色）AABB 内的像素扣除玩家位移以消除角色残影
+                if (hasPlayerAabb && !isFirstPerson) {
+                    if (all(greaterThanEqual(worldPos, ubo.playerAabbMin.xyz)) &&
+                        all(lessThanEqual(worldPos, ubo.playerAabbMax.xyz))) {
+                        prevWorldPos -= ubo.playerDeltaAndFar.xyz;
+                    }
+                }
+                vec4 prevClip = ubo.prevViewProj * vec4(prevWorldPos, 1.0);
+                if (prevClip.w > 1e-5) {
+                    vec2 prevNdc = prevClip.xy / prevClip.w;
+                    vec2 prevUvMetal = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                    motion = prevUvMetal * fOutSize - currPx;
+                }
+            }
+            outRevZ = clamp(vanillaRevZ, 1e-6, 1.0);
+            handled = true;
+        }
+    } else if (hasVoxy) {
+        // 情形 3：原版为天空且 Voxy 远景深度有效（Voxy 深度为 Standard-Z，1.0 表示远平面天空）
+        float vxZ = texture(uVoxyDepth, uvSample).r;
+        if (vxZ < 1.0 - 1e-6) {
+            float vxClipZ = voxyClipOpenGL ? (vxZ * 2.0 - 1.0) : vxZ;
+            vec4 vxWorldH = ubo.vxCurrInvViewProj * vec4(ndcXY, vxClipZ, 1.0);
+            if (abs(vxWorldH.w) > 1e-6) {
+                vec3 worldPos = vxWorldH.xyz / vxWorldH.w;
+                vec3 prevWorldPos = worldPos + ubo.camDeltaAndNear.xyz;
+                vec4 prevClip = ubo.vxPrevViewProj * vec4(prevWorldPos, 1.0);
+                if (prevClip.w > 1e-5) {
+                    vec2 prevNdc = prevClip.xy / prevClip.w;
+                    vec2 prevUvMetal = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                    motion = prevUvMetal * fOutSize - currPx;
+                }
+
+                // 生成与原版 Reverse-Z 范围连续且严格单调的远景深度，避免远近景接缝撕裂或被误判为天空 0.0
+                float nearP = max(ubo.camDeltaAndNear.w, 1e-4);
+                float farP = max(ubo.playerDeltaAndFar.w, nearP + 1.0);
+                float dist = max(length(worldPos), nearP);
+                float vanRev = 0.0;
+                if (ubo.playerAabbMax.w > 0.5) {
+                    vec4 vanClip = ubo.currViewProj * vec4(worldPos, 1.0);
+                    if (abs(vanClip.w) > 1e-6) {
+                        float vanZ = vanClip.z / vanClip.w;
+                        if (vanillaClipOpenGL) {
+                            vanZ = vanZ * 0.5 + 0.5;
+                        }
+                        vanRev = vanillaDepthReversed ? vanZ : (1.0 - vanZ);
+                    }
+                } else {
+                    vanRev = (nearP * (farP - dist)) / (dist * (farP - nearP));
+                }
+
+                if (vanRev > 1e-5) {
+                    outRevZ = clamp(vanRev, 1e-5, 1.0);
+                } else {
+                    // 超出原版远平面的 Voxy 远山按距离反比单调压缩到 [1e-7, 1e-5]，与天空 0.0 清晰分离
+                    outRevZ = clamp(1e-5 * (farP / max(dist, farP)), 1e-7, 1e-5);
+                }
+            } else {
+                outRevZ = clamp(1.0 - vxZ, 1e-7, 1.0);
+            }
+            handled = true;
+        }
+    }
+
+    if (!handled) {
+        // 情形 4：纯天空/云层像素，双点差分构造严格平移不变射线；齐次投影直接约去射线长度，省去多余开方与除法
+        outRevZ = 0.0;
+        float zNear = vanillaClipOpenGL ? -0.5 : (vanillaDepthReversed ? 0.75 : 0.25);
+        float zFar  = vanillaClipOpenGL ?  0.5 : (vanillaDepthReversed ? 0.25 : 0.75);
+        vec4 pNearH = ubo.currInvViewProj * vec4(ndcXY, zNear, 1.0);
+        vec4 pFarH  = ubo.currInvViewProj * vec4(ndcXY, zFar,  1.0);
+        if (abs(pNearH.w) > 1e-6 && abs(pFarH.w) > 1e-6) {
+            vec3 rayDir = (pFarH.xyz / pFarH.w) - (pNearH.xyz / pNearH.w);
+            if (dot(rayDir, rayDir) > 1e-12) {
+                vec4 prevSkyClip = ubo.prevViewProj * vec4(rayDir, 0.0);
+                if (prevSkyClip.w > 1e-5) {
+                    vec2 prevNdc = prevSkyClip.xy / prevSkyClip.w;
+                    vec2 prevUvMetal = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+                    motion = prevUvMetal * fOutSize - currPx;
+                }
+            }
+        }
+    }
+
+    // 数值安全防护：彻底阻断 NaN/Inf 及极端运动矢量流入 MetalFX 内部光流管线
+    if (any(isnan(motion)) || any(isinf(motion))) {
+        motion = vec2(0.0);
+    }
+    vec2 maxMotion = fOutSize * 2.0;
+    motion = clamp(motion, -maxMotion, maxMotion);
+    if (isnan(outRevZ) || isinf(outRevZ)) {
+        outRevZ = 0.0;
+    }
+    outRevZ = clamp(outRevZ, 0.0, 1.0);
+
+    imageStore(uOutDepth, ivec2(px), vec4(outRevZ, 0.0, 0.0, 0.0));
+    imageStore(uOutMotion, ivec2(px), vec4(motion, 0.0, 0.0));
+}

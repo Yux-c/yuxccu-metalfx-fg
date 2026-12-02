@@ -1,0 +1,84 @@
+// 小爱原生 Apple Silicon MetalFX 2x 帧生成模组（MC 26.3 RenderPearl Vulkan / MoltenVK 1.4.2）
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.fabricmc.net/' }
+    maven { url = 'https://maven.terraformersmc.com/releases/' }
+}
+
+loom {
+    runs {
+        // 默认以 RenderPearl Vulkan 后端启动开发环境客户端
+        client {
+            programArgs '--graphicsBackend', 'vulkan'
+        }
+    }
+}
+
+dependencies {
+    // MC 26.3（官方无混淆）+ Fabric Loader 0.20.1 + Fabric API 0.167.0+26.3
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+    // 显式声明 LWJGL Vulkan（含 EXTMetalObjects）与 Shaderc（用于编译 motion_depth_gen.comp）
+    compileOnly "org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}"
+    compileOnly "org.lwjgl:lwjgl-shaderc:${project.lwjgl_version}"
+    // Mod Menu 可选配置界面 API（仅编译期依赖，零运行时强制依赖）
+    compileOnly "com.terraformersmc:modmenu:21.0.1"
+
+    // 离线测试所需 macOS arm64 原生库（Shaderc / Vulkan）
+    testImplementation "org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}"
+    testImplementation "org.lwjgl:lwjgl-shaderc:${project.lwjgl_version}"
+    testRuntimeOnly "org.lwjgl:lwjgl:${project.lwjgl_version}:natives-macos-arm64"
+    testRuntimeOnly "org.lwjgl:lwjgl-shaderc:${project.lwjgl_version}:natives-macos-arm64"
+    testRuntimeOnly "org.lwjgl:lwjgl-vulkan:${project.lwjgl_version}:natives-macos-arm64"
+}
+
+// 替换 fabric.mod.json 中的版本占位符
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand 'version': project.version
+    }
+}
+
+// 使用 Java 25 作为编译目标，匹配 Minecraft 26.3 官方运行环境
+def targetJavaVersion = 25
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = 'UTF-8'
+    it.options.release = targetJavaVersion
+    it.options.deprecation = true
+}
+
+java {
+    def javaVersion = JavaVersion.toVersion(targetJavaVersion)
+    if (JavaVersion.current() < javaVersion) {
+        toolchain.languageVersion = JavaLanguageVersion.of(targetJavaVersion)
+    }
+}
+
+// 将开源协议文件随模组 JAR 一并打包，满足 MIT 与 Modrinth 分发规范
+jar {
+    from('LICENSE') {
+        rename { "${it}_${project.base.archivesName.get()}" }
+    }
+}
+
+// 仅在存在真实 JUnit 测试时执行，避免空测试集报错
+test {
+    filter {
+        includeTestsMatching '*Test'
+        setFailOnNoMatchingTests(false)
+    }
+}

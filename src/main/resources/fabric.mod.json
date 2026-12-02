@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "yuxccu_metalfx_fg",
+  "version": "${version}",
+  "name": "Yuxccu's MetalFX Frame Gen",
+  "description": "Native Apple Silicon MetalFX 2x Frame Generation (MTLFXFrameInterpolator) for Minecraft 26.3 Vulkan (RenderPearl + MoltenVK), with full Vitrail, Voxy, and YSM compatibility.",
+  "authors": [
+    "Yuxccu"
+  ],
+  "contact": {
+    "homepage": "https://github.com/Yux-c/yuxccu-metalfx-fg",
+    "sources": "https://github.com/Yux-c/yuxccu-metalfx-fg",
+    "issues": "https://github.com/Yux-c/yuxccu-metalfx-fg/issues"
+  },
+  "license": "MIT",
+  "icon": "assets/yuxccu_metalfx_fg/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.xiaoai.metalfx.XiaoAiMetalFxMod"
+    ],
+    "modmenu": [
+      "com.xiaoai.metalfx.client.MetalFxModMenuIntegration"
+    ]
+  },
+  "mixins": [
+    "xiaoai_metalfx.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~26.3",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "vitrail": "*",
+    "voxy": "*",
+    "modmenu": "*"
+  }
+}

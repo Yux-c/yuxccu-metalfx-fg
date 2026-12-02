@@ -1,0 +1,37 @@
+#version 450
+
+// Yuxccu's MetalFX Frame Gen（v1.0.0）：高速 Compute Y 翻转缩放拷贝着色器
+// mode = 0u：Y 翻转双线性降采样（RenderPearl 底向上 -> Metal 顶向下）
+// mode = 1u：Y 翻转 1:1 精确 texelFetch（RenderPearl <-> Metal 零滤波损失）
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform FlipBlitPush {
+    uvec4 dstSizeAndMode; // x = dstW，y = dstH，z = mode (0=Y翻转双线性, 1=Y翻转1:1精确)，w = 保留
+} pc;
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy;
+    uvec2 dstSize = pc.dstSizeAndMode.xy;
+    if (px.x >= dstSize.x || px.y >= dstSize.y) {
+        return;
+    }
+
+    uint mode = pc.dstSizeAndMode.z;
+    vec4 color;
+    if (mode == 1u) {
+        // 1:1 原生分辨率 Y 翻转：精确抓取对应纹素，零滤波损失
+        ivec2 srcCoord = ivec2(int(px.x), int(dstSize.y) - 1 - int(px.y));
+        color = texelFetch(uSrc, srcCoord, 0);
+    } else {
+        // 缩放档位 Y 翻转：翻转 V 轴执行硬件双线性降采样
+        vec2 uv = vec2((float(px.x) + 0.5) / float(dstSize.x),
+                       1.0 - (float(px.y) + 0.5) / float(dstSize.y));
+        color = texture(uSrc, uv);
+    }
+
+    imageStore(uDst, ivec2(px), color);
+}

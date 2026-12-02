@@ -1,0 +1,12 @@
+// Fabric Loom 插件仓库配置（小爱 MetalFX 帧生成模组）
+pluginManagement {
+    repositories {
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        gradlePluginPortal()
+    }
+}
+
+rootProject.name = 'xiaoai-metalfx-fg'
